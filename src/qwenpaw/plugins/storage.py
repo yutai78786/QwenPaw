@@ -153,7 +153,13 @@ class PluginStorage:
                 stream.flush()
                 os.fsync(stream.fileno())
             self._guard()
-            os.replace(temporary, path)
+            # Windows can briefly deny the replace while a reader holds the
+            # destination open (WinError 5/32/33 sharing/lock violations).
+            # Retry those transient denials instead of losing the write;
+            # POSIX errors have no winerror and propagate unchanged.
+            from ..utils.io_utils import _replace_with_windows_retry
+
+            _replace_with_windows_retry(Path(temporary), path)
         finally:
             if os.path.exists(temporary):
                 os.unlink(temporary)
