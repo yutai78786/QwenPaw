@@ -4,7 +4,7 @@
 
 Provides access to QwenPaw capabilities via thin delegation:
 - ctx.chat() / ctx.chat_stream() → Workspace.stream_query()
-- ctx.storage.get/set/search → SafeJSONSession (namespaced)
+- ctx.storage.get/set → global app KV storage (namespaced)
 - ctx.tools.invoke() → ToolCoordinator
 - ctx.notify() → ChannelManager
 - ctx.ui.push/confirm → UIBridge (SSE + ApprovalService)
@@ -59,23 +59,30 @@ class AppStorage:
             key=key,
             value=None,
             create_if_not_exist=False,
+            delete=True,
         )
 
     async def keys(self) -> List[str]:
-        """List all keys in this app's namespace."""
+        """List all keys in this app's namespace.
+
+        Hides ``_``-prefixed runtime bookkeeping (e.g. the session
+        layer's ``_context_generation``) so apps see only their own KV.
+        """
         try:
             state = await self._session.get_session_state_dict(
                 session_id=self._namespace,
                 allow_not_exist=True,
             )
-            return list(state.keys())
+            return [key for key in state if not key.startswith("_")]
         except Exception:
             return []
 
     async def clear_namespace(self) -> None:
         """Delete all data in this app's namespace."""
         try:
-            await self._session.delete_session(session_id=self._namespace)
+            await self._session.delete_session_state(
+                session_id=self._namespace,
+            )
         except Exception:
             pass
 
@@ -202,6 +209,7 @@ class PawAppContext:
     _plugin_registry: Any = field(default=None, repr=False)
     _session: Any = field(default=None, repr=False)
     _sse_channel: Any = field(default=None, repr=False)
+    _driver_management_grant: Any = field(default=None, repr=False)
 
     # ─── Chat ───────────────────────────────────────────────────────
 
@@ -443,7 +451,7 @@ class PawAppContext:
             if sid == self._session_namespace()
             else "New analysis"
         )
-        resolved_name = (name or default_name).strip()[:80] or default_name
+        resolved_name = (name or default_name).strip() or default_name
         if existing is None:
             existing = ChatSpec(
                 session_id=sid,
@@ -508,7 +516,7 @@ class PawAppContext:
         chat = await workspace.chat_manager.get_chat(chat_id)
         if chat is None or not self._owns_chat_spec(chat):
             return None
-        resolved_name = name.strip()[:80]
+        resolved_name = name.strip()
         if not resolved_name:
             raise ValueError("name is required")
         updated = await workspace.chat_manager.patch_chat(
@@ -666,15 +674,41 @@ class PawAppContext:
         channels: Optional[List[str]] = None,
         title: str = "",
         body: str = "",
+        user_id: str = "",
+        session_id: str = "",
     ) -> None:
-        """Send multi-channel notification."""
-        # pylint: disable=unused-argument
-        # Will delegate to ChannelManager when available
-        logger.info(
-            "PawApp notify: channels=%s title=%s",
-            channels,
-            title,
-        )
+        """Send a notification through the workspace's channels.
+
+        Delivers ``title``/``body`` as plain text via the workspace's
+        ChannelManager. Delivery is best-effort per channel; failures
+        are logged and do not raise.
+        """
+        text = "\n".join(part for part in (title, body) if part)
+        workspace = await self._get_workspace()
+        channel_manager = getattr(workspace, "channel_manager", None)
+        if channel_manager is None:
+            logger.info(
+                "PawApp notify (no channel manager): channels=%s title=%s",
+                channels,
+                title,
+            )
+            return
+        target_user = user_id or self.user_id
+        for channel in channels or []:
+            try:
+                await channel_manager.send_text(
+                    channel=channel,
+                    user_id=target_user,
+                    session_id=session_id or f"{channel}:{target_user}",
+                    text=text,
+                )
+            except Exception:
+                logger.warning(
+                    "PawApp notify failed: app=%s channel=%s",
+                    self.app_id,
+                    channel,
+                    exc_info=True,
+                )
 
     # ─── Toast ──────────────────────────────────────────────────────
 

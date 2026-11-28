@@ -30,6 +30,7 @@ from services.runtime_files.atomic_store import (
 )
 from services.runtime_files.errors import RecordNotFoundError
 from services.runtime_files.locking import CrossProcessFileLock
+from services.runtime_files.path_safety import is_link_stat, is_link_path
 from services.runtime_files.models import (
     ChangeOrigin,
     ChangeRoundRecord,
@@ -45,11 +46,13 @@ from services.runtime_files.models import (
 )
 
 from .commit import (
+    DIFF_SEMANTICS_MIGRATED,
     CommitJournalState,
     ProjectCommitJournal,
     _candidate_hash,
     _review_operation_id,
     _runtime_change,
+    _runtime_path_segment,
     _update_manual_edit_buffer,
     _validate_same_round,
     is_protected_pointer,
@@ -208,7 +211,7 @@ class ProjectCommitRecoveryCoordinator:
         transactions_root = runtime_root / "transactions"
         if not transactions_root.exists():
             return ProjectRecoveryReport(project_id=project_id, outcomes=())
-        if transactions_root.is_symlink() or not transactions_root.is_dir():
+        if is_link_path(transactions_root) or not transactions_root.is_dir():
             outcome = TransactionRecoveryOutcome(
                 transaction_id="<transactions-root>",
                 action=RecoveryAction.INTEGRITY_ERROR,
@@ -289,9 +292,10 @@ class ProjectCommitRecoveryCoordinator:
     ) -> TransactionRecoveryOutcome:
         transaction_id = transaction_root.name
         state_before: CommitJournalState | None = None
+        inputs = None
         try:
             entry_stat = transaction_root.lstat()
-            if stat.S_ISLNK(entry_stat.st_mode) or not stat.S_ISDIR(
+            if is_link_stat(entry_stat) or not stat.S_ISDIR(
                 entry_stat.st_mode,
             ):
                 raise _IntegrityProblem(
@@ -304,7 +308,7 @@ class ProjectCommitRecoveryCoordinator:
                 raise _IntegrityProblem(
                     "transaction directory has no journal.json",
                 ) from exc
-            if stat.S_ISLNK(journal_stat.st_mode) or not stat.S_ISREG(
+            if is_link_stat(journal_stat) or not stat.S_ISREG(
                 journal_stat.st_mode,
             ):
                 raise _IntegrityProblem(
@@ -355,7 +359,45 @@ class ProjectCommitRecoveryCoordinator:
                         )
                     except Exception:  # noqa: BLE001 - unreadable snapshot
                         skip_terminal = True
-                if skip_terminal:
+                incomplete_policy = (
+                    self._incomplete_frozen_round_policy(
+                        transaction_root,
+                        runtime_root,
+                        probe_journal,
+                    )
+                    if skip_terminal
+                    else None
+                )
+                if incomplete_policy is ReviewPolicy.REQUIRE_REVIEW:
+                    # A durable review boundary still needs an actionable
+                    # decision. Propagate a failed proof as an integrity
+                    # outcome, leaving the journal and the evidence in place.
+                    inputs = self._load_inputs(
+                        project_id,
+                        runtime_root,
+                        transaction_root,
+                    )
+                elif (
+                    skip_terminal
+                    and (
+                        probe_journal.state
+                        is CommitJournalState.PROJECT_REPLACED
+                        or incomplete_policy is not None
+                    )
+                    and isinstance(probe_base, Mapping)
+                    and isinstance(probe_base.get("schema_version"), int)
+                    and 0
+                    < probe_base["schema_version"]
+                    < CURRENT_PROJECT_SCHEMA_VERSION
+                ):
+                    # The first migration and an original historical writer
+                    # can both leave a fully provable publication behind.
+                    inputs = self._verified_frozen_publication(
+                        project_id,
+                        runtime_root,
+                        transaction_root,
+                    )
+                if skip_terminal and inputs is None:
                     state_after = probe_journal.state
                     if (
                         probe_journal.state
@@ -391,7 +433,7 @@ class ProjectCommitRecoveryCoordinator:
                         detail="terminal transaction (frozen-model snapshots)",
                     )
 
-            inputs = self._load_inputs(
+            inputs = inputs or self._load_inputs(
                 project_id,
                 runtime_root,
                 transaction_root,
@@ -524,6 +566,77 @@ class ProjectCommitRecoveryCoordinator:
                 state_after=state_before,
                 detail=f"{type(exc).__name__}: {exc}",
             )
+
+    @staticmethod
+    def _incomplete_frozen_round_policy(
+        transaction_root: Path,
+        runtime_root: Path,
+        journal: ProjectCommitJournal,
+    ) -> ReviewPolicy | None:
+        if (
+            journal.state is CommitJournalState.ABORTED
+            or journal.round_id is None
+        ):
+            return None
+        round_id = _runtime_path_segment(journal.round_id)
+        transaction_round = AtomicJsonRecordStore(
+            transaction_root / "round.json",
+            ChangeRoundRecord,
+        ).read_or_none()
+        aggregate = AtomicJsonRecordStore(
+            runtime_root / "change-rounds" / round_id / "round.json",
+            ChangeRoundRecord,
+        ).read_or_none()
+        record = aggregate or transaction_round
+        if record is None:
+            return None
+        if (
+            record.round_id != round_id
+            or record.project_id != journal.project_id
+        ):
+            raise _IntegrityProblem(
+                "Frozen review Round identity conflicts with journal",
+            )
+        if transaction_round is not None and aggregate is not None:
+            _validate_same_round(aggregate, transaction_round)
+        if record.status is TransactionStatus.ACTIVE:
+            return record.review_policy
+        if record.status is TransactionStatus.PENDING_REVIEW:
+            review = (
+                runtime_root / "reviews" / f"review-{round_id}" / "review.json"
+            )
+            if (
+                journal.state is CommitJournalState.PROJECT_REPLACED
+                or not review.is_file()
+                or not (runtime_root / "state.json").is_file()
+            ):
+                return record.review_policy
+        return None
+
+    def _verified_frozen_publication(
+        self,
+        project_id: str,
+        runtime_root: Path,
+        transaction_root: Path,
+    ) -> _RecoveryInputs | None:
+        """Verify publication from frozen snapshots and the live Project authority."""
+        try:
+            inputs = self._load_inputs(
+                project_id,
+                runtime_root,
+                transaction_root,
+            )
+            if inputs.final_data is None:
+                return None
+            self._prove_current_is_published(
+                inputs,
+                self.store.read(project_id),
+            )
+        except (
+            Exception
+        ):  # Unverifiable frozen history keeps its original handling.
+            return None
+        return inputs
 
     def _load_inputs(
         self,
@@ -665,7 +778,26 @@ class ProjectCommitRecoveryCoordinator:
                     "prepared final generation must equal or follow latest generation",
                 )
 
-        requested = diff_json(base_data, candidate_data)
+        # touched_pointers were recorded against the representation the
+        # committing boundary diffed, tagged by journal.diff_semantics.  A
+        # current (MIGRATED) journal normalized base.json to the model_dump --
+        # the same representation candidate.json is built from -- so system
+        # normalization (defaulted fields, timestamp canonicalisation) is not
+        # mistaken for a user edit.  A legacy (SOURCE) journal diffed the raw
+        # base.json verbatim; replaying it against the migrated model_dump
+        # would surface a load-time repair (e.g. muting an older overlapping
+        # narration) as a phantom edit and brick an otherwise valid
+        # transaction.  See _diff_base_document / commit._snapshot_document.
+        requested = diff_json(
+            _diff_base_document(
+                journal.diff_semantics,
+                base_data,
+                base_project,
+                candidate_data,
+                journal.touched_pointers,
+            ),
+            candidate_data,
+        )
         protected = sorted(
             change.pointer
             for change in requested
@@ -826,7 +958,19 @@ class ProjectCommitRecoveryCoordinator:
                 raise _IntegrityProblem(
                     "current Project differs from prepared final.json",
                 )
-            changes = _business_changes(inputs.latest_data, inputs.final_data)
+            # Recompute against the representation the journal recorded
+            # (journal.diff_semantics) so this matches the ChangeSet commit
+            # persisted from its own base/candidate documents; see
+            # _diff_latest_document and _business_changes.
+            changes = _business_changes(
+                _diff_latest_document(
+                    inputs.journal.diff_semantics,
+                    inputs.latest_data,
+                    inputs.latest_project,
+                    inputs.final_data,
+                ),
+                inputs.final_data,
+            )
             if not changes:
                 raise _IntegrityProblem(
                     "prepared Project publication has no business changes",
@@ -838,9 +982,20 @@ class ProjectCommitRecoveryCoordinator:
                 "pre-publish latest cannot be reconstructed safely",
             )
         candidate_changes = _business_changes(
-            inputs.base_data,
+            _diff_base_document(
+                inputs.journal.diff_semantics,
+                inputs.base_data,
+                inputs.base_project,
+                inputs.candidate_data,
+                inputs.journal.touched_pointers,
+            ),
             inputs.candidate_data,
         )
+        # ``current`` is always freshly loaded and normalized, and
+        # base_project.model_dump() is the matching normalized base, so this
+        # side is representation-independent: each pair is internally
+        # consistent and a load-time repair cancels out.  Only the raw
+        # candidate side above must follow the journal's recorded semantics.
         current_changes = _business_changes(
             inputs.base_project.model_dump(mode="json"),
             current.project.model_dump(mode="json"),
@@ -1401,7 +1556,115 @@ def _replace_journal(
     )
 
 
+def _writer_document(
+    project: Project,
+    writer: dict[str, Any],
+    touched_pointers: list[str],
+) -> dict[str, Any]:
+    """Reproduce the model dump of the writer that prepared these snapshots.
+
+    The final snapshot is the writer's canonical model dump. A candidate
+    predating publication has the same shape except for explicitly requested
+    removals. Only fields introduced by the other edition differ here.
+    """
+    document = project.model_dump(mode="json")
+    for field, empty in (
+        ("narrative_edges", []),
+        ("interactive_presentation", None),
+    ):
+        if field not in writer and f"/{field}" not in touched_pointers:
+            document.pop(field, None)
+        elif field not in document:
+            # A linear reader accepts only the interactive writer's empty
+            # presentation. Its validated source supplies the original shape.
+            document[field] = writer.get(field, empty)
+    if (
+        "name_source" not in writer
+        and "/name_source" not in touched_pointers
+        and "interactive_presentation" not in writer
+    ):
+        # The linear writer preceding both provenance and native audio did
+        # not serialize these fields, even inside whole-element change values.
+        document.pop("name_source", None)
+        for timeline in document["timelines"]["items"].values():
+            for element in timeline["elements_by_id"].values():
+                creation = element["creation"]
+                if creation["type"] in {"r2v", "t2v", "i2v"}:
+                    creation.pop("generate_audio", None)
+    return document
+
+
+def _diff_base_document(
+    diff_semantics: int,
+    base_data: dict[str, Any],
+    base_project: Project,
+    writer: dict[str, Any],
+    touched_pointers: list[str],
+) -> dict[str, Any]:
+    """Base document to diff, matching the journal's recorded semantics.
+
+    A ``DIFF_SEMANTICS_MIGRATED`` journal recorded ``touched_pointers`` and
+    business changes against the migrated ``model_dump`` (the representation
+    ``candidate.json`` is built from), so recovery replays that.  A legacy
+    ``DIFF_SEMANTICS_SOURCE`` journal -- including any persisted before the
+    field existed, which default to source -- diffed the raw ``base.json``
+    verbatim; replaying it against the ``model_dump`` would resurface a
+    load-time repair (e.g. muting an older overlapping narration) as a phantom
+    edit and brick an otherwise valid transaction.  See
+    ``commit._snapshot_document``.
+    """
+
+    if diff_semantics >= DIFF_SEMANTICS_MIGRATED:
+        version = writer.get("schema_version")
+        if (
+            isinstance(version, int)
+            and version == base_data.get("schema_version")
+            and version < CURRENT_PROJECT_SCHEMA_VERSION
+        ):
+            # The historical before/after pair has one writer schema. Verify
+            # its own pointers and value hashes without inserting v10 defaults.
+            return base_data
+        return _writer_document(base_project, writer, touched_pointers)
+    return base_data
+
+
+def _diff_latest_document(
+    diff_semantics: int,
+    latest_data: dict[str, Any] | None,
+    latest_project: Project | None,
+    writer: dict[str, Any],
+) -> dict[str, Any] | None:
+    """Pre-publish latest document to diff; see :func:`_diff_base_document`.
+
+    ``None`` when the transaction never prepared a ``latest.json`` snapshot.
+    """
+
+    if latest_project is None or latest_data is None:
+        return None
+    return _diff_base_document(
+        diff_semantics,
+        latest_data,
+        latest_project,
+        writer,
+        [],
+    )
+
+
 def _business_changes(before: Any, after: Any) -> tuple[JsonChange, ...]:
+    """Non-protected changes between two documents of one representation.
+
+    Both sides must be the SAME representation, selected by the journal's
+    ``diff_semantics`` via :func:`_diff_base_document` /
+    :func:`_diff_latest_document`.  For a ``DIFF_SEMANTICS_MIGRATED`` journal
+    that is the normalized ``model_dump`` on both sides, so system
+    normalization (defaulted fields, timestamp canonicalisation) and load-time
+    repairs never surface as phantom user edits.  For a legacy
+    ``DIFF_SEMANTICS_SOURCE`` journal it is the raw persisted source on both
+    sides, so recovery replays exactly what the committing boundary recorded.
+    Mixing the two -- a migrated base against a raw candidate -- is what
+    diverges from the ChangeSet ``commit`` persisted and bricks recovery.
+    """
+
     return tuple(
         change
         for change in diff_json(before, after)
@@ -1412,9 +1675,26 @@ def _business_changes(before: Any, after: Any) -> tuple[JsonChange, ...]:
 def _prepared_business_changes(
     inputs: _RecoveryInputs,
 ) -> tuple[JsonChange, ...]:
-    if inputs.latest_data is not None and inputs.final_data is not None:
-        return _business_changes(inputs.latest_data, inputs.final_data)
-    return _business_changes(inputs.base_data, inputs.candidate_data)
+    if inputs.latest_project is not None and inputs.final_data is not None:
+        return _business_changes(
+            _diff_latest_document(
+                inputs.journal.diff_semantics,
+                inputs.latest_data,
+                inputs.latest_project,
+                inputs.final_data,
+            ),
+            inputs.final_data,
+        )
+    return _business_changes(
+        _diff_base_document(
+            inputs.journal.diff_semantics,
+            inputs.base_data,
+            inputs.base_project,
+            inputs.candidate_data,
+            inputs.journal.touched_pointers,
+        ),
+        inputs.candidate_data,
+    )
 
 
 def _change_signatures(
