@@ -44,6 +44,7 @@ Run: pytest tests/test_environments.py -v
 from __future__ import annotations
 
 import logging
+import re
 import time
 import pytest
 from playwright.sync_api import Page, Locator, expect, TimeoutError
@@ -400,28 +401,48 @@ def cleanup_env_var(page: Page, api_context, key: str):
         navigate_to_environments(page)
         row = row_for_key(page, key)
         if row.count() > 0:
-            row.locator(DELETE_BTN_BY_LABEL).first.click()
-            confirm_ok = confirm_button(page, ok=True)
-            expect(confirm_ok).to_be_visible(timeout=5000)
-            confirm_ok.click()
+            delete_variable_via_ui(page, key)
             page.wait_for_timeout(1000)
             logger.info(f"Cleanup: {key} deleted via UI")
     except Exception as exc:
         logger.warning(f"Cleanup of {key} failed: {exc}")
 
 
+def delete_confirmation_group(page: Page, key: str) -> Locator:
+    """Return the delete confirmation panel for ``key``.
+
+    Since #8859 DeleteAction renders its confirmation inside an antd Popover,
+    which portals to document.body: the panel is no longer a descendant of
+    the variable's row. Address it at page level by accessible name — the
+    group's aria-label is the delete prompt embedding the (per-run unique)
+    key, e.g. 'Delete "E2E_DEL_123456"?', so the key alone identifies it
+    across locales.
+    """
+    return page.get_by_role("group", name=re.compile(re.escape(key))).first
+
+
+def delete_confirm_button(confirmation: Locator) -> Locator:
+    """Return the confirmation panel's confirm button.
+
+    Since #8859 the panel buttons carry no aria-labels; their accessible
+    names are the visible texts (confirmText / common.cancel). For env rows
+    confirmText is confirmation.deleteEnv ("Delete variable" / "删除变量").
+    """
+    return confirmation.get_by_role(
+        "button", name=re.compile(r"Delete variable|删除变量")
+    ).first
+
+
 def delete_variable_via_ui(page: Page, key: str):
-    """Delete a custom variable through the inline confirmation."""
+    """Delete a custom variable through the Popover confirmation (#8859)."""
     row = row_for_key(page, key)
     expect(row).to_be_visible(timeout=10000)
     delete_btn = row.locator(DELETE_BTN_BY_LABEL).first
     expect(delete_btn).to_be_visible(timeout=5000)
     delete_btn.click()
-    confirmation = row.locator('[role="group"]').first
+    confirmation = delete_confirmation_group(page, key)
     expect(confirmation).to_be_visible(timeout=5000)
-    confirm = confirmation.locator(
-        'button[aria-label="Confirm"], button[aria-label="确认"]'
-    ).first
+    confirm = delete_confirm_button(confirmation)
     expect(confirm).to_be_visible(timeout=5000)
     confirm.click()
 
@@ -892,15 +913,16 @@ class TestDeleteEnvironment:
 
     Covers:
     1. Create a variable through the UI
-    2. Click the row delete action (aria-label="Delete")
-    3. Verify the confirm dialog (title "Delete Variable", okText "Delete")
+    2. Click the row delete action (aria-label='Delete "KEY"?')
+    3. Verify the confirmation popover (group named 'Delete "KEY"?')
     4. Confirm -> row disappears and the count drops
     5. Verify the variable is gone from the API
     6. Cancel path: the variable survives
 
     Note: deleting an unsaved table row needed no confirmation before #7538.
-    Deletion now always goes through `Modal.confirm`, so the dialog itself is
-    part of the asserted flow.
+    Since #8859 the row delete confirmation is an antd Popover portaled
+    outside the row (it replaced the inline button group), so the panel
+    itself is part of the asserted flow.
     """
 
     @pytest.mark.test_id("ENV-004")
@@ -935,11 +957,11 @@ class TestDeleteEnvironment:
             log_test_step("3. Open delete confirm and cancel it")
             row = row_for_key(page, test_key)
             row.locator(DELETE_BTN_BY_LABEL).first.click()
-            confirmation = row.locator('[role="group"]').first
+            confirmation = delete_confirmation_group(page, test_key)
             expect(confirmation).to_be_visible(timeout=5000)
             expect(confirmation).to_contain_text(test_key)
-            cancel_btn = confirmation.locator(
-                'button[aria-label="Cancel"], button[aria-label="取消"]'
+            cancel_btn = confirmation.get_by_role(
+                "button", name=re.compile(r"Cancel|取消")
             ).first
             expect(cancel_btn).to_be_visible(timeout=5000)
             cancel_btn.click()
