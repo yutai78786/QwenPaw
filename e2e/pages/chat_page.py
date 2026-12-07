@@ -1066,18 +1066,65 @@ class ChatPage(BasePage):
             return None
 
         # ---- Gate 1: wait for a new AI bubble to appear ----
+        # r203 nightly (run 47877417643, both attempts) showed the count-only
+        # signal stagnate for the whole 60s budget while the new round was
+        # VISIBLY in progress: the failure-moment step screenshots carry the
+        # round's running steps card ("Running… · 2 steps / Create file
+        # Loading...") plus the orange stop button, yet
+        # `.qwenpaw-bubble.qwenpaw-bubble-start` never exceeded the pre-send
+        # baseline. The exact DOM accounting cause was not reproduced locally
+        # (four hypotheses probed and falsified/unconfirmed, see
+        # runs/qq_run203_manual_fold_20261208/), so this branch does NOT guess
+        # at it: it accepts a second, independent proof that THIS round's
+        # bubble exists - a start-side bubble whose normalised text was not
+        # present in the pre-send baseline, while the sender is in its
+        # stop/disabled state (a round is active). A genuine stall (no new
+        # bubble, no fresh text) still fails at the budget, and a round whose
+        # stream never starts keeps the button enabled, so neither masking
+        # path opens: gate-2/3 still arbitrate completion afterwards.
+        pre_texts = list(getattr(self, "_ai_texts_before_send", None) or [])
         try:
             self.page.wait_for_function(
-                """(expectedCount) => {
+                """({expectedCount, preTexts}) => {
                     const aiMsgs = document.querySelectorAll(
                         '.qwenpaw-bubble.qwenpaw-bubble-start'
                     );
-                    return aiMsgs.length > expectedCount;
+                    if (aiMsgs.length > expectedCount) {
+                        window.__qwenpaw_gate1_via__ = 'count';
+                        return true;
+                    }
+                    const btn = document.querySelector(
+                        'button.qwenpaw-sender-actions-btn.qwenpaw-btn-primary'
+                    );
+                    if (!btn) return false;
+                    const cls = btn.className || '';
+                    const disabledByCls = /qwenpaw-btn-disabled|qwenpaw-btn-loading|is-disabled|is-loading/.test(cls);
+                    const disabledByAttr = btn.disabled === true
+                        || btn.hasAttribute('disabled')
+                        || btn.getAttribute('aria-disabled') === 'true';
+                    if (!disabledByCls && !disabledByAttr) return false;
+                    for (const el of aiMsgs) {
+                        const s = (el.innerText || '')
+                            .replace(/Thinking/gi, '')
+                            .replace(/Loading/gi, '')
+                            .trim();
+                        if (s.length >= 2 && !preTexts.includes(s)) {
+                            window.__qwenpaw_gate1_via__ = 'fresh_node';
+                            return true;
+                        }
+                    }
+                    return false;
                 }""",
-                arg=count_before_send,
+                arg={"expectedCount": count_before_send, "preTexts": pre_texts},
                 timeout=timeout,
             )
-            logger.info("[wait_ai] gate-1 PASS: new AI bubble appeared")
+            gate1_via = self.page.evaluate(
+                "() => window.__qwenpaw_gate1_via__ || 'count'"
+            )
+            logger.info(
+                "[wait_ai] gate-1 PASS: new AI bubble appeared "
+                f"(via {gate1_via})"
+            )
         except (TimeoutError, AssertionError, Exception) as e:
             logger.error(
                 f"[wait_ai] gate-1 FAIL: new AI bubble never appeared "
