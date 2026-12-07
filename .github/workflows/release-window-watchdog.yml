@@ -225,6 +225,83 @@ jobs:
             done
           }
 
+          heal_absent_stamps() {
+            # heal_absent_stamps <base-branch>
+            # Stamp green ONLY on heads whose "Release Window" status is ABSENT.
+            #
+            # Why this exists: the sentinel is the only producer of this required
+            # status for new PRs and new pushes. If it stops running, heads carry
+            # no status at all, and a required check that never reported blocks
+            # the merge. This job used to exit immediately when no lock marker
+            # was present, so nothing ever healed those heads: the whole repo
+            # stayed blocked with no self-recovery. That happened for real after
+            # GitHub began blocking pull_request_target by default in public
+            # repositories (2026-12-02): the sentinel produced 131 consecutive
+            # startup_failure runs and ten open PRs sat unmergeable for five days
+            # until a manual backfill was run.
+            #
+            # Safety rules (all fail closed):
+            #   * Only "absent" is healed. An existing state is NEVER overwritten:
+            #     a red stamp may be a leaked freeze remnant, and painting it
+            #     green would punch a hole through a release window.
+            #   * If a release run is queued/in-progress we do not heal, even
+            #     though the marker is absent — the marker may have leaked.
+            #   * If the release workflow cannot be located, or a status read
+            #     fails, we refuse to guess and report failure so the next patrol
+            #     retries. We never treat an unreadable status as "absent".
+            local base="$1" wf_ids wf_id n pr_list pr sha current healed=0 failures=0
+            wf_ids="$(gh api --paginate "repos/$REPO/actions/workflows" \
+              --jq '.workflows[] | select(.path | endswith("/release.yml")) | .id | tostring')"
+            wf_id="$(printf '%s\n' "$wf_ids" | awk 'NR==1')"
+            if [ -z "$wf_id" ]; then
+              echo "::error::Cannot locate the release workflow — refusing to heal stamps (fail closed)."
+              return 1
+            fi
+            n="$(gh api "repos/$REPO/actions/workflows/$wf_id/runs?status=in_progress&per_page=1" --jq '.total_count')"
+            if [ "$n" -gt 0 ]; then
+              echo "Release run in flight despite absent marker — not healing (fail closed)."
+              return 0
+            fi
+            n="$(gh api "repos/$REPO/actions/workflows/$wf_id/runs?status=queued&per_page=1" --jq '.total_count')"
+            if [ "$n" -gt 0 ]; then
+              echo "Release run queued despite absent marker — not healing (fail closed)."
+              return 0
+            fi
+
+            # Command substitution, NOT process substitution — see fetch_pr_list.
+            pr_list="$(fetch_pr_list "$base")"
+            if [ -z "$pr_list" ]; then
+              echo "No open non-draft PRs target '$base' — nothing to heal."
+              return 0
+            fi
+            while read -r pr sha; do
+              if ! current="$(gh api "repos/$REPO/commits/$sha/status" \
+                --jq '.statuses | map(select(.context == "Release Window")) | (first.state // "absent")' </dev/null)"; then
+                echo "::error::Could not read 'Release Window' status for PR #$pr ($sha); not guessing."
+                failures=$((failures + 1))
+                continue
+              fi
+              if [ "$current" != "absent" ]; then
+                continue
+              fi
+              if api_post_status "$sha" "success" "No release in flight — merges allowed" "$WATCHDOG_URL"; then
+                echo "Healed PR #$pr ($sha): absent -> green"
+                healed=$((healed + 1))
+              else
+                failures=$((failures + 1))
+              fi
+              sleep 0.25
+            done <<< "$pr_list"
+            if [ "$failures" -gt 0 ]; then
+              echo "::error::$failures PR(s) could not be healed; the next patrol retries."
+              return 1
+            fi
+            if [ "$healed" -gt 0 ]; then
+              echo "Healed $healed PR(s) that were missing the required 'Release Window' stamp."
+            fi
+            return 0
+          }
+
           default="$(gh api "repos/$REPO" --jq '.default_branch')"
 
           # ── Mode 1: one-time backfill (manual dispatch only) ───────────────
@@ -269,10 +346,13 @@ jobs:
           fi
 
           # ── Mode 2: scheduled reconcile — the sole unfreezer ───────────────
-          # 1. Is the lock-marker label even present? If not, nothing is frozen
-          #    and we exit (1 request while idle).
+          # 1. Is the lock-marker label even present? If not, nothing is frozen,
+          #    so there is no unfreeze to do — but heads may still be missing the
+          #    required stamp entirely (see heal_absent_stamps), so heal those
+          #    before exiting instead of leaving the repo blocked forever.
           if ! label_json="$(gh api "repos/$REPO/labels/release-window-active" 2>/dev/null)"; then
-            echo "No release-window-active label — nothing frozen. Exiting."
+            echo "No release-window-active label — nothing frozen."
+            heal_absent_stamps "$default"
             exit 0
           fi
           echo "Lock marker present; checking whether a release is still in flight."
