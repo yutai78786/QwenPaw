@@ -181,6 +181,9 @@ async def test_migration_identity_does_not_hide_legacy_history(
             "(session_id, storage_id, user_id, channel) VALUES (?, ?, ?, ?)",
             ("session-1", path.stem, "user-1", "console"),
         )
+    # Release the handle before the migration reset unlinks the database;
+    # Windows cannot delete a file that still has an open connection.
+    connection.close()
     workspace = _workspace(store)
     workspace.session = session
     manager = SimpleNamespace(
