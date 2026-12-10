@@ -518,6 +518,82 @@ def _poll_inbox_heartbeat(
     return []
 
 
+def _run_heartbeat_and_wait_result(app_server, deadline):
+    """Trigger a manual heartbeat run and wait for a ``heartbeat_result``.
+
+    ``register_mock_provider`` issues ``PUT /api/models/active``, which
+    schedules an async zero-downtime workspace reload
+    (``schedule_agent_reload``); the heartbeat config PUT additionally
+    reloads via ``AgentConfigWatcher`` (2s poll).  If the manual run
+    captures the pre-swap workspace instance, the reload's atomic swap
+    stops that instance before the run passes ``wait_workspace_ready``
+    and the inbox receives a ``heartbeat_error`` (ConfigurationException:
+    Agent workspace unavailable) instead of a ``heartbeat_result``.  The
+    product reports that error gracefully by design; re-triggering the
+    run once the swap has committed resolves to the new instance and
+    succeeds.  This retries only on that specific reload race, keyed by
+    the error event's ``run_id`` so a stale error never consumes more
+    than one retry, bounded by ``deadline`` and a small attempt cap.
+    Test-side timing hardening for a cross-platform nightly flake
+    (run205 py3.11-ubuntu job 148505419954 and run206 py3.11-macos
+    job 149355451916 failed with the identical signature while the
+    other legs passed); not a product fix.
+    """
+    attempts = 0
+    seen_error_run_ids = set()
+    while time.time() < deadline:
+        if attempts == 0:
+            run_resp = app_server.api_request(
+                "POST",
+                scoped("default", "/config/heartbeat/run"),
+                timeout=_HTTP_TIMEOUT,
+            )
+            assert run_resp.status_code == 200
+            assert run_resp.json().get("started") is True
+            attempts = 1
+        resp = app_server.api_request(
+            "GET",
+            "/api/console/inbox/events",
+            params={"source_type": "heartbeat"},
+            timeout=_HTTP_TIMEOUT,
+        )
+        if resp.status_code == 200:
+            body = resp.json()
+            events = body.get(
+                "events",
+                body if isinstance(body, list) else [],
+            )
+            results = [
+                e for e in events if e.get("event_type") == "heartbeat_result"
+            ]
+            if results:
+                return results
+            reload_race = [
+                e
+                for e in events
+                if e.get("event_type") == "heartbeat_error"
+                and "workspace is unavailable" in (e.get("body") or "")
+                and (e.get("payload") or {}).get("run_id")
+                not in seen_error_run_ids
+            ]
+            if reload_race and attempts < 3:
+                # Swap committed; re-trigger against the new instance.
+                for e in reload_race:
+                    seen_error_run_ids.add(
+                        (e.get("payload") or {}).get("run_id"),
+                    )
+                run_resp = app_server.api_request(
+                    "POST",
+                    scoped("default", "/config/heartbeat/run"),
+                    timeout=_HTTP_TIMEOUT,
+                )
+                assert run_resp.status_code == 200
+                assert run_resp.json().get("started") is True
+                attempts += 1
+        time.sleep(1.0)
+    return []
+
+
 def _setup_heartbeat(app_server, mock_url):
     """Register provider + write HEARTBEAT.md + configure inbox."""
     working_dir = app_server.working_dir
@@ -593,18 +669,9 @@ def test_heartbeat_inbox_end_to_end(  # pylint: disable=redefined-outer-name
     srv.force_error = False
     ctx = _setup_heartbeat(app_server, mock_url)
     try:
-        run_resp = app_server.api_request(
-            "POST",
-            scoped("default", "/config/heartbeat/run"),
-            timeout=_HTTP_TIMEOUT,
-        )
-        assert run_resp.status_code == 200
-        assert run_resp.json().get("started") is True
-
-        events = _poll_inbox_heartbeat(
+        events = _run_heartbeat_and_wait_result(
             app_server,
             time.time() + 30.0,
-            event_type="heartbeat_result",
         )
         assert len(events) >= 1, (
             "No heartbeat inbox event after 30s: " f"{app_server.logs_tail()}"
