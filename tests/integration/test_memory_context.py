@@ -537,7 +537,10 @@ def _run_heartbeat_and_wait_result(app_server, deadline):
     Test-side timing hardening for a cross-platform nightly flake
     (run205 py3.11-ubuntu job 148505419954 and run206 py3.11-macos
     job 149355451916 failed with the identical signature while the
-    other legs passed); not a product fix.
+    other legs passed; run208 run 49003036589 hit py3.11-ubuntu and
+    py3.11-macos together, and the same heartbeat_error signature also
+    failed test_heartbeat_inbox_event_body_contains_response on
+    py3.11-macos, which now uses this helper too); not a product fix.
     """
     attempts = 0
     seen_error_run_ids = set()
@@ -721,17 +724,9 @@ def test_heartbeat_inbox_event_body_contains_response(
     srv.force_error = False
     ctx = _setup_heartbeat(app_server, mock_url)
     try:
-        run_resp = app_server.api_request(
-            "POST",
-            scoped("default", "/config/heartbeat/run"),
-            timeout=_HTTP_TIMEOUT,
-        )
-        assert run_resp.status_code == 200
-
-        events = _poll_inbox_heartbeat(
+        events = _run_heartbeat_and_wait_result(
             app_server,
             time.time() + 30.0,
-            event_type="heartbeat_result",
         )
         assert len(events) >= 1, app_server.logs_tail()
 
