@@ -304,10 +304,9 @@ def test_production_app_serves_api_console_and_assets_below_base_path(
         '<script type="module" src="./assets/index.js"></script>',
         encoding="utf-8",
     )
-    (assets / "index.js").write_text(
-        "export const asset = 'unmodified';\n",
-        encoding="utf-8",
-    )
+    # Write exact bytes: text mode translates '\n' to '\r\n' on Windows, but
+    # the assertion below compares the served asset byte-for-byte.
+    (assets / "index.js").write_bytes(b"export const asset = 'unmodified';\n")
     env = {
         **os.environ,
         "QWENPAW_BASE_PATH": "/app/qwenpaw/web",
