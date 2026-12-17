@@ -1,3 +1,4 @@
+# -*- coding: utf-8 -*-
 """Fork-only probe instrumentation for r213 manual-retry triage.
 
 Prints the full traceback behind every TransportError.from_exception call
@@ -55,19 +56,17 @@ def _save(self, state):
     node = state.registered_node
     nonce = node.dpop_nonce if node is not None else None
     try:
-        result = _real_save(self, state)
+        _real_save(self, state)
     except Exception as exc:
         print(
-            "MZ_SAVE_FAIL nonce=%s exc=%s" % (nonce, type(exc).__name__),
+            f"MZ_SAVE_FAIL nonce={nonce} exc={type(exc).__name__}",
             flush=True,
         )
         raise
     print(
-        "MZ_SAVE_OK nonce=%s thread=%s"
-        % (nonce, threading.current_thread().name),
+        f"MZ_SAVE_OK nonce={nonce} thread={threading.current_thread().name}",
         flush=True,
     )
-    return result
 
 
 store_mod.RelayNodeStore.save = _save
