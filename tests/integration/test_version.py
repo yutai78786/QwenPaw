@@ -6,7 +6,16 @@ import subprocess
 import sys
 
 import pytest
+from helpers import default_http_timeout
 from packaging.version import Version
+
+# The child runs the full package init (environment custody, dependency
+# recovery, logging setup) before printing, so a cold start on a loaded
+# runner can exceed a tight budget even though the version itself is
+# retrieved successfully: nightly r213 (macOS py3.11) had already printed
+# the version when the former 10s budget expired. 60s matches the
+# app-startup budgets; QWENPAW_INTEGRATION_HTTP_TIMEOUT acts as a floor.
+_SUBPROCESS_TIMEOUT = default_http_timeout(60.0)
 
 
 @pytest.mark.integration
@@ -76,7 +85,7 @@ def test_version_via_subprocess() -> None:
         capture_output=True,
         text=True,
         check=False,
-        timeout=10,
+        timeout=_SUBPROCESS_TIMEOUT,
     )
     assert result.returncode == 0, f"Failed to get version: {result.stderr}"
     version = result.stdout.strip()
