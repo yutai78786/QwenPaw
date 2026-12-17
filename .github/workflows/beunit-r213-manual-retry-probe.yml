@@ -41,6 +41,7 @@ jobs:
       - name: V0 loop x30 (unmodified product code)
         shell: bash
         run: |
+          set +e
           mkdir -p probe_logs
           for i in $(seq 1 30); do
             python -m pytest -p mz_r213_trace_plugin \
@@ -54,10 +55,12 @@ jobs:
           cat probe_logs/summary.txt
 
       - name: Vfix loop x10 (retry_windows_replace=True)
+        if: always()
         shell: bash
         env:
           MZ_FIX_RETRY: "1"
         run: |
+          set +e
           for i in $(seq 1 10); do
             python -m pytest -p mz_r213_trace_plugin \
               --timeout=120 --timeout-method=thread \
