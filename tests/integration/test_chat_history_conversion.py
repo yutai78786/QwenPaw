@@ -373,11 +373,20 @@ def test_history_carries_metadata_and_timestamps(
     provider_id = register_mock_provider(app_server, mock_url)
     chat_id = None
     try:
-        _run_turn(app_server, user_id=user_id, prompt="hello metadata")
         chat_id = _create_chat(
             app_server,
             user_id=user_id,
             name="history metadata",
+        )
+        # Wait for the task-notification wake turn to settle before reading
+        # history, otherwise the wake message can land between the full read
+        # and the paged read below and its id is missing from ``indexed``
+        # (r220 win311 KeyError). Same pattern as the checkpoint-restore test.
+        _run_turn(
+            app_server,
+            user_id=user_id,
+            prompt="hello metadata",
+            notification_chat_id=chat_id,
         )
         messages = _read_history(app_server, chat_id)
         assert messages, "history was empty after a completed turn"
