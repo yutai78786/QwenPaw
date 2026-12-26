@@ -361,6 +361,28 @@ class ChannelRuntime:
                         reason_code=reason,
                     ) from None
                 except Exception:
+                    # Probe-only diagnostic (fork branch, never upstream):
+                    # append the original traceback to a fixed temp file so
+                    # the swallowed exception becomes visible. Control flow
+                    # is unchanged.
+                    try:
+                        import tempfile
+                        import traceback
+
+                        with open(
+                            os.path.join(
+                                tempfile.gettempdir(),
+                                "mz_r222_fence_exc.log",
+                            ),
+                            "a",
+                            encoding="utf-8",
+                        ) as _probe_log:
+                            _probe_log.write(
+                                "=== r222 fence original exception ===\n",
+                            )
+                            traceback.print_exc(file=_probe_log)
+                    except OSError:
+                        pass
                     raise ProtocolValidationError(
                         "management operation failed",
                         reason_code="PLATFORM_REQUEST_FAILED",

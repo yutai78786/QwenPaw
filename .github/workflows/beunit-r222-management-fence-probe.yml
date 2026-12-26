@@ -1,0 +1,71 @@
+name: beunit r222 management-fence probe
+
+# Temporary fork-only probe: loop the r222 red test file
+# tests/unit/plugins/test_sdk_channel_management.py on windows-latest
+# py3.11 to (a) measure the flake probability and (b) capture the
+# original exception swallowed by the management fence
+# (shared_worker.py except Exception -> PLATFORM_REQUEST_FAILED).
+# The fence patch only appends the original traceback to
+# %TEMP%/mz_r222_fence_exc.log; control flow is unchanged.
+# Delete after triage closes.
+
+on:
+  push:
+    branches:
+      - beunit/r222-management-fence-probe
+    paths:
+      - '.github/workflows/beunit-r222-management-fence-probe.yml'
+      - 'src/qwenpaw/channel_protocol/shared_worker.py'
+
+jobs:
+  probe:
+    name: probe - py3.11 - windows-latest
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: 'pip'
+
+      - name: Install dependencies
+        shell: bash
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev,test,full]" "setuptools<82"
+          python -m pip list | grep -iE "^(fastapi|starlette|agentscope|httpx|pytest|opentelemetry-api|sse-starlette) "
+
+      - name: Natural loop x30 (full management test file)
+        shell: bash
+        run: |
+          set +e
+          mkdir -p probe_logs
+          FENCE_LOG="$(python -c 'import tempfile,os;print(os.path.join(tempfile.gettempdir(),"mz_r222_fence_exc.log"))')"
+          echo "fence log: $FENCE_LOG"
+          for i in $(seq 1 30); do
+            echo "=== iteration $i ===" >> "$FENCE_LOG"
+            python -m pytest --timeout=120 --timeout-method=thread \
+              tests/unit/plugins/test_sdk_channel_management.py \
+              -q > "probe_logs/nat_$i.log" 2>&1
+            rc=$?
+            echo "nat_$i rc=$rc $(tail -1 "probe_logs/nat_$i.log")" \
+              >> probe_logs/summary.txt
+          done
+          cat probe_logs/summary.txt
+          echo '=== fence original exceptions ==='
+          if [ -f "$FENCE_LOG" ]; then
+            cp "$FENCE_LOG" probe_logs/fence_exc.log
+            cat probe_logs/fence_exc.log
+          else
+            echo '(no fence exception captured)'
+          fi
+
+      - name: Upload probe logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: r222-management-fence-probe-logs
+          path: probe_logs/
