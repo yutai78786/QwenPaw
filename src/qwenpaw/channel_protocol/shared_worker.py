@@ -6,10 +6,13 @@ from __future__ import annotations
 import asyncio
 import importlib.util
 import inspect
+import logging
 import os
 from pathlib import Path
 import sys
 from typing import Any
+
+logger = logging.getLogger(__name__)
 
 PLATFORM_STATES = frozenset(
     ("connecting", "connected", "disconnected", "failed"),
@@ -361,6 +364,10 @@ class ChannelRuntime:
                         reason_code=reason,
                     ) from None
                 except Exception:
+                    logger.exception(
+                        "Unhandled error in management handler for operation %r",
+                        request.operation,
+                    )
                     raise ProtocolValidationError(
                         "management operation failed",
                         reason_code="PLATFORM_REQUEST_FAILED",
