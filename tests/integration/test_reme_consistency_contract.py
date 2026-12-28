@@ -279,7 +279,7 @@ async def test_memory_extracts_authored_steer_without_rewriting_archive(
         archive = next(tmp_path.rglob("dialog/review.jsonl"))
         rows = [
             Msg.model_validate_json(line)
-            for line in archive.read_text().splitlines()
+            for line in archive.read_text(encoding="utf-8").splitlines()
         ]
         assert len(rows) == 2
         assert {row.id: row.content for row in rows} == {
