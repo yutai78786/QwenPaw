@@ -878,15 +878,23 @@ class TestChatIMEInput:
 class TestToolApproval:
     """Session-level tool approval toggle in the chat composer.
 
-    Covers the ApprovalLevelToggle shipped in upstream #5685:
+    Covers the ApprovalLevelToggle shipped in upstream #5685, re-anchored
+    to the persistence contract introduced by #9165 (sessionControl):
     - APPROVAL-001: the toggle renders, offers exactly 5 levels, and the Tag
-      text follows the selection.
-    - APPROVAL-002: the chosen level is persisted in localStorage and survives
-      a page reload.
-    - APPROVAL-003: deleting a session clears its ``approval_level-<id>`` key.
+      text follows the selection; clicking the disabled JEV item must not
+      overwrite an existing persisted choice.
+    - APPROVAL-002: for a draft chat (no server id yet) the chosen level is
+      persisted in the sessionStorage session-backend draft and survives a
+      page reload.
+    - APPROVAL-003: for a saved chat the level is persisted server-side via
+      PUT /api/chats/{id}/harness, and deleting the session removes the
+      server-side settings with it.
 
-    None of these require an LLM — the toggle only writes localStorage and
-    injects ``request_context.approval_level`` into outbound requests.
+    None of these require an LLM — the toggle only persists the choice
+    (draft sessionStorage key / server harness settings) and injects it
+    into outbound requests. Pre-#9165 builds used localStorage
+    ``approval_level-*`` keys; the default Console chat no longer writes
+    that face.
     """
 
     @pytest.mark.p0
@@ -922,6 +930,14 @@ class TestToolApproval:
         expect(toggle).to_be_visible(timeout=10000)
 
         log_test_step("3. Assert all five approval options and JEV availability")
+        if not decision_enabled:
+            # Seed a NON-empty persisted choice before probing the disabled
+            # JEV item so the "changes nothing" check below is discriminating:
+            # under the #9165 contract the old localStorage comparison was
+            # {} == {} (both faces empty) — a tautology. The draft face holds
+            # a real STRICT preset that a buggy JEV write would overwrite.
+            chat.select_approval_level("STRICT")
+            expect(toggle).to_contain_text("Strict Mode")
         chat.open_approval_menu()
         expect(chat.page.locator(chat.APPROVAL_MENU_ITEM)).to_have_count(5)
         items = chat.get_approval_menu_items()
@@ -934,11 +950,15 @@ class TestToolApproval:
             "aria-disabled", str(not decision_enabled).lower()
         )
         if not decision_enabled:
-            previous_label = toggle.inner_text()
-            previous_storage = chat.get_approval_storage_entries()
+            previous_presets = chat.get_draft_approval_presets()
+            assert "STRICT" in previous_presets, (
+                f"STRICT draft preset missing before JEV probe: {previous_presets}"
+            )
             jev.click()
-            expect(toggle).to_have_text(previous_label)
-            assert chat.get_approval_storage_entries() == previous_storage
+            expect(toggle).to_contain_text("Strict Mode")
+            assert chat.get_draft_approval_presets() == previous_presets, (
+                "disabled JEV click changed the persisted approval preset"
+            )
         chat.page.keyboard.press("Escape")
         chat.wait(300)
 
@@ -956,7 +976,8 @@ class TestToolApproval:
     def test_approval_level_persists_across_reload(
         self, clean_chat_page: ChatPage, request: pytest.FixtureRequest
     ):
-        """A selected level is stored in localStorage and survives a reload."""
+        """A selected level is persisted in the session-backend draft and
+        survives a reload (post-#9165 contract, draft chat path)."""
         test_name = request.node.name
 
         log_test_step("1. Open the Chat page")
@@ -966,9 +987,14 @@ class TestToolApproval:
         chat.select_approval_level("STRICT")
         expect(chat.get_approval_toggle()).to_contain_text("Strict Mode")
 
-        log_test_step("3. Assert the choice is written to localStorage")
-        entries = chat.get_approval_storage_entries()
-        assert "STRICT" in entries.values(), f"STRICT not persisted: {entries}"
+        log_test_step("3. Assert the choice is written to the sessionStorage draft")
+        # Upstream #9165: a draft chat (no server id yet) persists the level
+        # under sessionStorage key ["qwenpaw-session-backend",agent,session],
+        # settings.<harness>.approval_preset — NOT localStorage approval_level-*.
+        drafts = chat.get_session_backend_drafts()
+        assert drafts, "no session-backend draft key found after select"
+        presets = chat.get_draft_approval_presets()
+        assert "STRICT" in presets, f"STRICT not persisted in draft: {presets}"
 
         log_test_step("4. Reload and assert the level persists")
         chat.page.reload()
@@ -976,9 +1002,9 @@ class TestToolApproval:
             state="visible", timeout=30000
         )
         expect(chat.get_approval_toggle()).to_contain_text("Strict Mode")
-        entries_after = chat.get_approval_storage_entries()
-        assert "STRICT" in entries_after.values(), (
-            f"STRICT lost after reload: {entries_after}"
+        presets_after = chat.get_draft_approval_presets()
+        assert "STRICT" in presets_after, (
+            f"STRICT lost after reload: {presets_after}"
         )
 
         log_test_result(test_name, True, 0)
@@ -991,7 +1017,12 @@ class TestToolApproval:
         api_context,
         request: pytest.FixtureRequest,
     ):
-        """Deleting a session removes its ``approval_level-<id>`` localStorage key."""
+        """Deleting a session removes its server-side harness settings.
+
+        Post-#9165 contract: a saved chat persists the approval level via
+        PUT /api/chats/{id}/harness (settings.<harness>.approval_preset);
+        deleting the chat must take the settings with it (GET -> 404).
+        """
         test_name = request.node.name
 
         log_test_step("1. Seed a real chat via API so a deletable row exists (no LLM)")
@@ -1008,6 +1039,9 @@ class TestToolApproval:
             pytest.skip(
                 f"chat seed failed ({seed.status}); cannot test delete cleanup"
             )
+        chat_id = seed.json().get("id")
+        if not chat_id:
+            pytest.skip("chat seed returned no id; cannot test delete cleanup")
 
         log_test_step("2. Open chat, open the session list, select the seeded session")
         chat = clean_chat_page.open()
@@ -1017,23 +1051,50 @@ class TestToolApproval:
         chat.switch_to_session(0)
         chat.wait(500)
 
-        log_test_step("3. Select STRICT and capture the persisted approval key(s)")
-        chat.select_approval_level("STRICT")
-        entries = chat.get_approval_storage_entries()
-        strict_keys = [k for k, v in entries.items() if v == "STRICT"]
-        assert strict_keys, f"no STRICT approval_level entry after select: {entries}"
+        log_test_step("3. Select STRICT and assert server-side persistence (PUT + GET)")
+        harness_url = re.compile(
+            rf"/api/chats/{re.escape(chat_id)}/harness(?:\?.*)?$"
+        )
+        with chat.page.expect_response(
+            lambda r: harness_url.search(r.url) and r.request.method == "PUT",
+            timeout=15000,
+        ) as put_info:
+            chat.select_approval_level("STRICT")
+        put_resp = put_info.value
+        assert put_resp.status == 200, f"PUT harness failed: {put_resp.status}"
+        put_body = put_resp.json()
+        put_presets = [
+            prefs.get("approval_preset")
+            for prefs in (put_body.get("settings") or {}).values()
+            if isinstance(prefs, dict)
+        ]
+        assert "STRICT" in put_presets, (
+            f"STRICT not in PUT harness settings: {put_body}"
+        )
+        assert put_body.get("effective_approval") == "STRICT", (
+            f"effective_approval not STRICT after select: {put_body}"
+        )
+        expect(chat.get_approval_toggle()).to_contain_text("Strict Mode")
+        # Independent server-side read (api_context carries X-Agent-Id).
+        get_resp = api_context.get(f"/api/chats/{chat_id}/harness")
+        assert get_resp.status == 200, (
+            f"GET harness failed after select: {get_resp.status}"
+        )
+        assert get_resp.json().get("effective_approval") == "STRICT", (
+            f"server-side approval not STRICT: {get_resp.text()[:300]}"
+        )
 
         log_test_step("4. Delete the session via the more-menu")
         chat.open_session_list()
         chat.delete_session(0)
         chat.wait(800)
 
-        log_test_step("5. Assert the approval key(s) were cleared on delete")
-        after = chat.get_approval_storage_entries()
-        for k in strict_keys:
-            assert k not in after, (
-                f"approval key {k} not cleared after delete; still present: {after}"
-            )
+        log_test_step("5. Assert the server-side settings are gone with the chat")
+        after = api_context.get(f"/api/chats/{chat_id}/harness")
+        assert after.status == 404, (
+            f"harness settings still reachable after delete: "
+            f"{after.status} {after.text()[:200]}"
+        )
 
         log_test_result(test_name, True, 0)
 

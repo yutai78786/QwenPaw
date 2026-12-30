@@ -255,7 +255,22 @@ class ChatPage(BasePage):
     #     and whose visible text is the active model name otherwise.
     #   * embedded picker rows: ``button.<css-module modelSelectButton>``
     #     (ModelSelector ``embedded`` branch, index.tsx:1291).
+    # Upstream #9165 (4b29ee655, merged 2026-12-30) refactored
+    # SessionThinking into the ``useSessionThinking`` hook and moved the
+    # trigger into SessionModelPicker: whenever backendChoices render
+    # (sessionControls defaults to true), the accessible name becomes
+    # t("harnessSettings.chooseForChat") = "Choose a Harness for this
+    # chat, currently {{name}}" (zh: "选择本聊天的 Harness，当前为
+    # {{name}}"). The name embeds the active harness, so match by PREFIX;
+    # the raw-key arm covers the i18n cold start exactly like the
+    # pre-#9165 arms below. The "Thinking intensity" arms are kept for
+    # pre-#9165 builds (live probe 2026-12-31 at f1489f0da: old trigger
+    # count=0; the new trigger opens the same dialog with the modelChoice
+    # hop-2 face intact).
     MODEL_THINKING_TRIGGER = (
+        'button[aria-label^="Choose a Harness for this chat"], '
+        'button[aria-label^="选择本聊天的 Harness"], '
+        'button[aria-label="harnessSettings.chooseForChat"], '
         'button[aria-label="Thinking intensity"], '
         'button[aria-label="思考强度"], '
         # i18n cold-start arm: before the locale bundle resolves, the
@@ -2280,7 +2295,15 @@ class ChatPage(BasePage):
         return self
 
     def get_approval_storage_entries(self) -> dict:
-        """Read all ``approval_level-*`` localStorage entries as {key: value}."""
+        """Read all ``approval_level-*`` localStorage entries as {key: value}.
+
+        Legacy face: since upstream #9165 the default Console chat persists
+        the approval choice through the session-backend contract (draft
+        sessionStorage key / ``PUT /api/chats/{id}/harness``) and no longer
+        writes these keys. Kept for pre-#9165 builds and the
+        sessionControl-absent fallback branch; new assertions should use
+        ``get_session_backend_drafts`` / the harness API instead.
+        """
         return self.page.evaluate(
             """() => {
                 const out = {};
@@ -2293,6 +2316,53 @@ class ChatPage(BasePage):
                 return out;
             }"""
         )
+
+    def get_session_backend_drafts(self) -> dict:
+        """Read the post-#9165 sessionStorage session-backend drafts.
+
+        Upstream #9165 moved the approval choice of a draft chat (no server
+        chat id yet) from localStorage ``approval_level-*`` into a
+        sessionStorage draft keyed
+        ``JSON.stringify(["qwenpaw-session-backend", agent, session])``.
+        Each value is a SessionBackendView:
+        ``{"backend_id": ..., "settings": {<harness>: {"approval_preset": ...}}}``
+        (console/src/features/session-settings/sessionBackend.ts saveDraft).
+
+        Returns {key: parsed_view}; a value that fails to parse is kept as
+        its raw string so callers can still see it.
+        """
+        return self.page.evaluate(
+            """() => {
+                const out = {};
+                for (let i = 0; i < sessionStorage.length; i++) {
+                    const k = sessionStorage.key(i);
+                    if (k && k.indexOf('["qwenpaw-session-backend"') === 0) {
+                        const raw = sessionStorage.getItem(k);
+                        try { out[k] = JSON.parse(raw); }
+                        catch (e) { out[k] = raw; }
+                    }
+                }
+                return out;
+            }"""
+        )
+
+    def get_draft_approval_presets(self) -> list:
+        """approval_preset values across all session-backend drafts.
+
+        Scans every harness entry of every draft's ``settings`` so the
+        assertion does not hard-code the active harness name.
+        """
+        presets = []
+        for view in self.get_session_backend_drafts().values():
+            if not isinstance(view, dict):
+                continue
+            settings = view.get("settings")
+            if not isinstance(settings, dict):
+                continue
+            for prefs in settings.values():
+                if isinstance(prefs, dict) and prefs.get("approval_preset"):
+                    presets.append(prefs["approval_preset"])
+        return presets
 
     # ========== Sidebar date groups (upstream #5643) ==========
 
@@ -2344,9 +2414,10 @@ class ChatPage(BasePage):
         """Open the model picker panel.
 
         Post-#7899 the picker is reached in two hops from the sender area:
-        the ``SessionThinking`` trigger (``aria-label`` = "Thinking
-        intensity" / "思考强度") opens a Popover; inside it, when a model is
-        already bound to the session, ``ThinkingControl`` shows a
+        the session trigger opens a Popover — since #9165 its accessible
+        name is "Choose a Harness for this chat, currently <harness>"
+        (pre-#9165: "Thinking intensity" / "思考强度"); inside it, when a
+        model is already bound to the session, ``ThinkingControl`` shows a
         ``modelChoice`` button that flips the panel into the embedded
         ``ModelSelector``. When no model is bound yet the embedded picker
         is shown straight away, so hop 2 is skipped.
