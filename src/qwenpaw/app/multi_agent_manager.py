@@ -1360,8 +1360,8 @@ class MultiAgentManager:
                 latest_config,
                 None,
             )
-            now = time.monotonic()
             for key in sorted(keys):
+                now = time.monotonic()
                 budget = (
                     max(0.0, deadlines[key] - now)
                     if key in deadlines
